@@ -2113,7 +2113,7 @@ async function loadAll(){
   DB={H,rows};
   DATA_TS=new Date();
   // Invalidar caches derivados
-  try{CLI_CURRENT_VENDOR=null;DETA_CLI2VEND=null;DETA_NAME2VEND=null;}catch(_){}
+  try{CLI_CURRENT_VENDOR=null;DETA_CLI2VEND=null;DETA_NAME2VEND=null;CELENE_ALIAS_MAP=null;}catch(_){}
 }
 function fmtTS(d){if(!d)return '';const MM=['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];let h=d.getHours(),m=d.getMinutes();const ap=h<12?'a.m.':'p.m.';let h12=h%12;if(h12===0)h12=12;return `${d.getDate()} ${MM[d.getMonth()]} ${d.getFullYear()}, ${h12}:${String(m).padStart(2,'0')} ${ap}`;}
 function paintPace(){
@@ -2199,6 +2199,66 @@ function _currentOrgOf(code){
   if(!CLI_CURRENT_VENDOR)CLI_CURRENT_VENDOR=_buildCurrentVendorMap();
   return CLI_CURRENT_VENDOR[String(code||'').trim()]||null;
 }
+
+// --- UNIFICACION DE CLIENTES DE CELENE ---
+// Celene S. cambio de razon social (AE → Tulancingo). Algunos clientes tienen
+// DOS codigos distintos (uno en cada org) para el MISMO negocio. Este mapa
+// agrupa ambos codigos bajo el mas reciente, para evitar duplicados y sumar
+// la facturacion real sin sumar objetivos (los objetivos del codigo nuevo
+// quedan vacios, asi que la suma sigue dando el objetivo original).
+let CELENE_ALIAS_MAP=null;
+function _normCliName(s){
+  if(!s)return '';
+  s=String(s).toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+  // Quita sufijos corporativos y abreviaturas comunes
+  s=s.replace(/\b(S\.?A\.? DE C\.?V\.?|SA DE CV|S\.?A\.?|S\.?C\.?|SAPI|SRL|SA DE RL|A\.?C\.?)\b/g,'');
+  s=s.replace(/[^A-Z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+  // Ordena palabras alfabeticamente (para que "LOPEZ JUAN" matchee "JUAN LOPEZ")
+  const words=s.split(' ').filter(w=>w.length>=2);
+  if(words.length<2)return s;
+  words.sort();
+  return words.join(' ');
+}
+function _isCelene(vendorName){
+  const k=keyName(vendorName||'');
+  return k==='CELENE S'||k==='CELENE'||k.indexOf('CELENE')===0;
+}
+function _buildCeleneAliasMap(){
+  const H=DB.H;
+  if(!H||!DB.rows.length)return {};
+  const byName=new Map();
+  DB.rows.forEach(r=>{
+    const v=getCell(r,'VENDEDOR',H);
+    if(!v||!_isCelene(v))return;
+    const code=String(getCell(r,'COD CLIENTE',H)||'').trim();
+    const name=String(getCell(r,'CLIENTE',H)||'').trim();
+    if(!code||!name)return;
+    const key=_normCliName(name);
+    if(!key)return;
+    if(!byName.has(key))byName.set(key,new Map());
+    const codes=byName.get(key);
+    if(!codes.has(code))codes.set(code,{latestRank:-1,name:name});
+    const info=codes.get(code);
+    const rank=periodRank(getCell(r,'AÑO',H)||getCell(r,'ANIO',H)||getCell(r,'ANO',H),getCell(r,'MES',H));
+    if(rank>info.latestRank)info.latestRank=rank;
+    // Preserva el nombre mas largo como representativo
+    if(name.length>info.name.length)info.name=name;
+  });
+  const map={};
+  byName.forEach(codes=>{
+    if(codes.size<2)return;
+    // Canonico: el codigo con el periodo mas reciente
+    let canonical=null,best=-1;
+    codes.forEach((info,code)=>{ if(info.latestRank>best){best=info.latestRank;canonical=code;} });
+    codes.forEach((_,code)=>{ if(code!==canonical)map[code]=canonical; });
+  });
+  return map;
+}
+function _codeAliasOf(code){
+  if(CELENE_ALIAS_MAP===null)CELENE_ALIAS_MAP=_buildCeleneAliasMap();
+  return CELENE_ALIAS_MAP[String(code||'').trim()]||null;
+}
+
 function clientGroups(orgId,periodKey){
   const H=DB.H; if(periodKey===undefined)periodKey=STATE.period;
   // Filtrar por org del vendedor M\u00c1S RECIENTE del cliente (no por vendedor de cada fila).
@@ -2208,7 +2268,9 @@ function clientGroups(orgId,periodKey){
     // Excluir clientes internos (nosotros mismos)
     const cliName=getCell(r,'CLIENTE',H);
     if(typeof isExcludedClient==='function'&&isExcludedClient(cliName))return false;
-    const code=String(getCell(r,'COD CLIENTE',H)||getCell(r,'CLIENTE',H)||'').trim();
+    const rawCode=String(getCell(r,'COD CLIENTE',H)||getCell(r,'CLIENTE',H)||'').trim();
+    // Si el codigo esta unificado a otro (caso Celene), uso el canonico para decidir org
+    const code=_codeAliasOf(rawCode)||rawCode;
     const curOrg=code?_currentOrgOf(code):null;
     if(curOrg)return curOrg===orgId;
     // fallback: si no tenemos vendedor actual, uso el de la fila
@@ -2216,7 +2278,11 @@ function clientGroups(orgId,periodKey){
   });
   if(periodKey!=='ALL') rows=rows.filter(r=>(norm(getCell(r,'A\u00d1O',H)||getCell(r,'ANIO',H)||getCell(r,'ANO',H))+'||'+norm(getCell(r,'MES',H)))===periodKey);
   const g=new Map();
-  rows.forEach(r=>{const code=getCell(r,'COD CLIENTE',H)||getCell(r,'CLIENTE',H)||JSON.stringify(r);if(!g.has(code))g.set(code,[]);g.get(code).push(r);});
+  rows.forEach(r=>{
+    const rawCode=getCell(r,'COD CLIENTE',H)||getCell(r,'CLIENTE',H)||JSON.stringify(r);
+    const code=_codeAliasOf(rawCode)||rawCode; // agrupa alias bajo el canonico
+    if(!g.has(code))g.set(code,[]);g.get(code).push(r);
+  });
   // Al construir el record, sobreescribimos rec.vendor con el vendedor M\u00c1S RECIENTE del cliente
   // (para que aparezca el actual, no uno viejo).
   return [...g.values()].map(arr=>{
@@ -2936,7 +3002,7 @@ function vendPushChange(code,fields,statusEl,cellEl){
         if(row){
           Object.keys(fieldsFull).forEach(h=>{const idx=H.idx(h);if(idx>=0)row[idx]=fieldsFull[h];});
           // Invalidar caches derivados por si cambió el vendedor del cliente
-          try{CLI_CURRENT_VENDOR=null;DETA_CLI2VEND=null;DETA_NAME2VEND=null;}catch(_){}
+          try{CLI_CURRENT_VENDOR=null;DETA_CLI2VEND=null;DETA_NAME2VEND=null;CELENE_ALIAS_MAP=null;}catch(_){}
         }
         if(statusEl){statusEl.className='vend-save-status ok';statusEl.innerHTML='<span class="vend-save-dot"></span>Guardado';setTimeout(()=>{statusEl.className='vend-save-status idle';statusEl.innerHTML='<span class="vend-save-dot"></span>Listo';},2500);}
         if(cellEl){cellEl.classList.remove('dirty','err');cellEl.classList.add('saved');setTimeout(()=>cellEl.classList.remove('saved'),1500);}
@@ -3053,7 +3119,7 @@ async function pollForRemoteChanges(){
       // Recargar CSV completo (nueva versión)
       await loadAll();
       // Invalidar mapa cliente→vendedor derivado
-      try{DETA_CLI2VEND=null;DETA_NAME2VEND=null;CLI_CURRENT_VENDOR=null;}catch(_){}
+      try{DETA_CLI2VEND=null;DETA_NAME2VEND=null;CLI_CURRENT_VENDOR=null;CELENE_ALIAS_MAP=null;}catch(_){}
       refreshCurrentView({silent:true});
     }
   }catch(_){}
